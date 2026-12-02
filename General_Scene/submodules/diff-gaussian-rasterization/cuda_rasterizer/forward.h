@@ -46,7 +46,11 @@ namespace FORWARD
 		const dim3 grid,
 		uint32_t* tiles_touched,
 		bool prefiltered,
-		bool antialiasing);
+		bool antialiasing,
+		float near_z,
+		float far_z,
+		float focal_xy,
+		float focal_yx);
 
 	// Main rasterization method.
 	void render(
@@ -62,7 +66,8 @@ namespace FORWARD
 		const float* bg_color,
 		float* out_color,
 		float* depths,
-		float* depth);
+		float* depth,
+		const float* proxy_z);
 }
 
 

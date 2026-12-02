@@ -71,7 +71,7 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 }
 
 // Forward version of 2D covariance matrix computation
-__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix)
+__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix, float focal_xy, float focal_yx, bool weather)
 {
 	// The following models the steps outlined by equations 29
 	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
@@ -83,12 +83,15 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 	const float limy = 1.3f * tan_fovy;
 	const float txtz = t.x / t.z;
 	const float tytz = t.y / t.z;
-	t.x = min(limx, max(-limx, txtz)) * t.z;
-	t.y = min(limy, max(-limy, tytz)) * t.z;
+	if (!weather)
+	{
+		t.x = min(limx, max(-limx, txtz)) * t.z;
+		t.y = min(limy, max(-limy, tytz)) * t.z;
+	}
 
 	glm::mat3 J = glm::mat3(
-		focal_x / t.z, 0.0f, -(focal_x * t.x) / (t.z * t.z),
-		0.0f, focal_y / t.z, -(focal_y * t.y) / (t.z * t.z),
+		focal_x / t.z, focal_xy / t.z, -(focal_x * t.x + focal_xy * t.y) / (t.z * t.z),
+		focal_yx / t.z, focal_y / t.z, -(focal_yx * t.x + focal_y * t.y) / (t.z * t.z),
 		0, 0, 0);
 
 	glm::mat3 W = glm::mat3(
@@ -174,7 +177,11 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered,
-	bool antialiasing)
+	bool antialiasing,
+	float near_z,
+	float far_z,
+	float focal_xy,
+	float focal_yx)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= P)
@@ -187,11 +194,18 @@ __global__ void preprocessCUDA(int P, int D, int M,
 
 	// Perform near culling, quit if outside.
 	float3 p_view;
-	if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
+	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
+	const bool weather = near_z > 0.0f;
+	if (weather)
+	{
+		p_view = transformPoint4x3(p_orig, viewmatrix);
+		if (p_view.z <= near_z || p_view.z >= far_z)
+			return;
+	}
+	else if (!in_frustum(idx, orig_points, viewmatrix, projmatrix, prefiltered, p_view))
 		return;
 
 	// Transform point by projecting
-	float3 p_orig = { orig_points[3 * idx], orig_points[3 * idx + 1], orig_points[3 * idx + 2] };
 	float4 p_hom = transformPoint4x4(p_orig, projmatrix);
 	float p_w = 1.0f / (p_hom.w + 0.0000001f);
 	float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
@@ -210,7 +224,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	}
 
 	// Compute 2D screen-space covariance matrix
-	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix, focal_xy, focal_yx, weather);
 
 	constexpr float h_var = 0.3f;
 	const float det_cov = cov.x * cov.z - cov.y * cov.y;
@@ -285,7 +299,8 @@ renderCUDA(
 	const float* __restrict__ bg_color,
 	float* __restrict__ out_color,
 	const float* __restrict__ depths,
-	float* __restrict__ invdepth)
+	float* __restrict__ invdepth,
+	const float* __restrict__ proxy_z)
 {
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
@@ -300,6 +315,7 @@ renderCUDA(
 	bool inside = pix.x < W&& pix.y < H;
 	// Done threads can help with fetching, but don't rasterize
 	bool done = !inside;
+	const float surface_z = (inside && proxy_z) ? proxy_z[pix_id] : 0.0f;
 
 	// Load start/end range of IDs to process in bit sorted list.
 	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];
@@ -344,6 +360,13 @@ renderCUDA(
 			// Keep track of current position in range
 			contributor++;
 
+			// The tile list is sorted by camera Z. The proxy wins ties.
+			if (proxy_z && depths[collected_id[j]] >= surface_z)
+			{
+				done = true;
+				continue;
+			}
+
 			// Resample using conic matrix (cf. "Surface 
 			// Splatting" by Zwicker et al., 2001)
 			float2 xy = collected_xy[j];
@@ -361,7 +384,7 @@ renderCUDA(
 			if (alpha < 1.0f / 255.0f)
 				continue;
 			float test_T = T * (1 - alpha);
-			if (test_T < 0.0001f)
+			if (!proxy_z && test_T < 0.0001f)
 			{
 				done = true;
 				continue;
@@ -375,6 +398,8 @@ renderCUDA(
 			expected_invdepth += (1 / depths[collected_id[j]]) * alpha * T;
 
 			T = test_T;
+			if (proxy_z && T < 0.0001f)
+				done = true;
 
 			// Keep track of last range entry to update this
 			// pixel.
@@ -409,7 +434,8 @@ void FORWARD::render(
 	const float* bg_color,
 	float* out_color,
 	float* depths,
-	float* depth)
+	float* depth,
+	const float* proxy_z)
 {
 	renderCUDA<NUM_CHANNELS> << <grid, block >> > (
 		ranges,
@@ -423,7 +449,8 @@ void FORWARD::render(
 		bg_color,
 		out_color,
 		depths, 
-		depth);
+		depth,
+		proxy_z);
 }
 
 void FORWARD::preprocess(int P, int D, int M,
@@ -451,7 +478,11 @@ void FORWARD::preprocess(int P, int D, int M,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered,
-	bool antialiasing)
+	bool antialiasing,
+	float near_z,
+	float far_z,
+	float focal_xy,
+	float focal_yx)
 {
 	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
 		P, D, M,
@@ -479,6 +510,7 @@ void FORWARD::preprocess(int P, int D, int M,
 		grid,
 		tiles_touched,
 		prefiltered,
-		antialiasing
+		antialiasing,
+		near_z, far_z, focal_xy, focal_yx
 		);
 }

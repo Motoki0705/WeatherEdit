@@ -38,6 +38,15 @@ RasterizeGaussiansCUDA(
 	const bool antialiasing,
 	const bool debug);
 
+std::tuple<int, torch::Tensor, torch::Tensor>
+RasterizeWeatherCUDA(
+	const torch::Tensor& means3D, const torch::Tensor& colors,
+	const torch::Tensor& opacity, const torch::Tensor& scales,
+	const torch::Tensor& rotations, const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix, const torch::Tensor& proxy_z,
+	float fx, float fy, float focal_xy, float focal_yx,
+	float near_z, float far_z, int64_t max_binning_bytes);
+
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
  	const torch::Tensor& background,

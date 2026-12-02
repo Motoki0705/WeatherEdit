@@ -219,7 +219,8 @@ int CudaRasterizer::Rasterizer::forward(
 	float* depth,
 	bool antialiasing,
 	int* radii,
-	bool debug)
+	bool debug,
+	const WeatherRasterOptions* weather)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -272,7 +273,11 @@ int CudaRasterizer::Rasterizer::forward(
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered,
-		antialiasing
+		antialiasing,
+		weather ? weather->near_z : 0.0f,
+		weather ? weather->far_z : 0.0f,
+		weather ? weather->focal_xy : 0.0f,
+		weather ? weather->focal_yx : 0.0f
 	), debug)
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
@@ -330,12 +335,13 @@ int CudaRasterizer::Rasterizer::forward(
 		geomState.means2D,
 		feature_ptr,
 		geomState.conic_opacity,
-		imgState.accum_alpha,
+		weather ? weather->transmittance : imgState.accum_alpha,
 		imgState.n_contrib,
 		background,
 		out_color,
 		geomState.depths,
-		depth), debug)
+		depth,
+		weather ? weather->proxy_z : nullptr), debug)
 
 	return num_rendered;
 }

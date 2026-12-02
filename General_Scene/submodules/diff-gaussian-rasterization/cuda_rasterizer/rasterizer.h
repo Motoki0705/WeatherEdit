@@ -17,6 +17,16 @@
 
 namespace CudaRasterizer
 {
+	struct WeatherRasterOptions
+	{
+		const float* proxy_z;
+		float* transmittance;
+		float near_z;
+		float far_z;
+		float focal_xy;
+		float focal_yx;
+	};
+
 	class Rasterizer
 	{
 	public:
@@ -52,7 +62,8 @@ namespace CudaRasterizer
 			float* depth,
 			bool antialiasing,
 			int* radii = nullptr,
-			bool debug = false);
+			bool debug = false,
+			const WeatherRasterOptions* weather = nullptr);
 
 		static void backward(
 			const int P, int D, int M, int R,

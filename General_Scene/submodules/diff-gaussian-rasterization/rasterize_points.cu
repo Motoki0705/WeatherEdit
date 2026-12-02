@@ -23,6 +23,9 @@
 #include <fstream>
 #include <string>
 #include <functional>
+#include <limits>
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 
 std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t) {
     auto lambda = [&t](size_t N) {
@@ -121,6 +124,67 @@ RasterizeGaussiansCUDA(
 		debug);
   }
   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer, out_invdepth);
+}
+
+std::tuple<int, torch::Tensor, torch::Tensor>
+RasterizeWeatherCUDA(
+	const torch::Tensor& means3D, const torch::Tensor& colors,
+	const torch::Tensor& opacity, const torch::Tensor& scales,
+	const torch::Tensor& rotations, const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix, const torch::Tensor& proxy_z,
+	float fx, float fy, float focal_xy, float focal_yx,
+	float near_z, float far_z, int64_t max_binning_bytes)
+{
+	TORCH_CHECK(means3D.dim() == 2 && means3D.size(1) == 3 && proxy_z.dim() == 2,
+		"Expected Nx3 Gaussian centers and HxW proxy Z");
+	const int64_t count = means3D.size(0);
+	const int64_t h = proxy_z.size(0), w = proxy_z.size(1);
+	TORCH_CHECK(h > 0 && w > 0 && h * w <= std::numeric_limits<int>::max(),
+		"Invalid weather image dimensions");
+	const int64_t tiles = ((w + BLOCK_X - 1) / BLOCK_X) * ((h + BLOCK_Y - 1) / BLOCK_Y);
+	TORCH_CHECK(count <= std::numeric_limits<int>::max() / tiles, "Weather tile index overflow");
+	TORCH_CHECK(colors.sizes() == means3D.sizes() && scales.sizes() == means3D.sizes()
+		&& opacity.dim() == 1 && opacity.size(0) == count
+		&& rotations.dim() == 2 && rotations.size(0) == count && rotations.size(1) == 4
+		&& viewmatrix.numel() == 16 && projmatrix.numel() == 16,
+		"Inconsistent weather raster input shapes");
+	for (const auto& tensor : {means3D, colors, opacity, scales, rotations, viewmatrix, projmatrix, proxy_z})
+		TORCH_CHECK(tensor.is_cuda() && tensor.device() == means3D.device()
+			&& tensor.scalar_type() == torch::kFloat32 && tensor.is_contiguous(),
+			"Weather raster inputs must be contiguous float32 on one CUDA device");
+	TORCH_CHECK(fx > 0 && fy > 0 && near_z > 0 && far_z > near_z && max_binning_bytes > 0,
+		"Invalid weather camera or binning limit");
+
+	const c10::cuda::CUDAGuard guard(means3D.device());
+	auto rgb = torch::zeros({3, h, w}, means3D.options());
+	auto transmittance = torch::ones({h, w}, means3D.options());
+	if (count == 0)
+		return {0, rgb, transmittance};
+
+	auto background = torch::zeros({3}, means3D.options());
+	auto radii = torch::empty({count}, means3D.options().dtype(torch::kInt32));
+	auto bytes = means3D.options().dtype(torch::kByte);
+	auto geometry = torch::empty({0}, bytes);
+	auto binning = torch::empty({0}, bytes);
+	auto image = torch::empty({0}, bytes);
+	auto resize_binning = resizeFunctional(binning);
+	auto bounded_binning = [&](size_t size) {
+		TORCH_CHECK(size <= static_cast<size_t>(max_binning_bytes),
+			"Weather binning requires ", size, " bytes, limit is ", max_binning_bytes);
+		return resize_binning(size);
+	};
+	const CudaRasterizer::WeatherRasterOptions weather{
+		proxy_z.data_ptr<float>(), transmittance.data_ptr<float>(), near_z, far_z, focal_xy, focal_yx
+	};
+	const int overlap = CudaRasterizer::Rasterizer::forward(
+		resizeFunctional(geometry), bounded_binning, resizeFunctional(image), count, 0, 0,
+		background.data_ptr<float>(), w, h, means3D.data_ptr<float>(), nullptr,
+		colors.data_ptr<float>(), opacity.data_ptr<float>(), scales.data_ptr<float>(), 1.0f,
+		rotations.data_ptr<float>(), nullptr, viewmatrix.data_ptr<float>(), projmatrix.data_ptr<float>(),
+		nullptr, w / (2 * fx), h / (2 * fy), false, rgb.data_ptr<float>(), nullptr, false,
+		radii.data_ptr<int>(), false, &weather);
+	C10_CUDA_KERNEL_LAUNCH_CHECK();
+	return {overlap, rgb, transmittance};
 }
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
