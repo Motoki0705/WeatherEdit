@@ -126,14 +126,14 @@ def gpu_usage():
 
 def _sampling_digest(state):
     digest = hashlib.sha256()
-    for a in (
+    for array in (
         state.position,
         state.scale,
         state.quaternion_wxyz,
         state.opacity,
         state.linear_rgb,
     ):
-        digest.update(memoryview(a).cast("B"))
+        digest.update(memoryview(np.ascontiguousarray(array)).cast("B"))
     return digest.hexdigest()
 
 
