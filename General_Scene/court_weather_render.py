@@ -187,6 +187,7 @@ def render_request(path: Path) -> Path:
                 recipe["count"],
                 recipe["scale_factor"],
                 recipe["opacity_factor"],
+                recipe.get("opacity_rule", "linear"),
             )
             state_key = (*episode_id, weather["time_tick"])
             if state_key != latest_key:
@@ -231,6 +232,8 @@ def render_request(path: Path) -> Path:
             "elapsed_seconds": monotonic() - started,
             "peak_allocated_bytes": torch.cuda.max_memory_allocated(),
             "peak_reserved_bytes": torch.cuda.max_memory_reserved(),
+            "host_peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            * 1024,
             "gpu_used_mib": used,
             "gpu_total_mib": total,
             "output_bytes": (output / name).stat().st_size,

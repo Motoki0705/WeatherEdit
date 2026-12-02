@@ -95,6 +95,7 @@ class ParticleEpisode:
         count,
         scale_factor,
         opacity_factor,
+        opacity_rule="linear",
     ):
         if effect not in {"rain", "fog"} or strength not in {"weak", "medium"}:
             raise ValueError(
@@ -106,6 +107,8 @@ class ParticleEpisode:
             raise ValueError("Particle count must be a positive integer.")
         if any(_number(v) <= 0 for v in (source_unit_m, scale_factor, opacity_factor)):
             raise ValueError("Unit and multipliers must be positive.")
+        if opacity_rule not in {"linear", "optical_depth"}:
+            raise ValueError("Expected linear or optical_depth opacity.")
         low, high = (
             np.asarray(minimum_m, dtype=float),
             np.asarray(maximum_m, dtype=float),
@@ -167,7 +170,12 @@ class ParticleEpisode:
             quaternion = np.broadcast_to(orient.as_quat(scalar_first=True), (count, 4))
         self.quaternion_wxyz = quaternion.astype(np.float32)
         opacity = rng.normal(row["opacity_mean"], row["opacity_std"], size=count)
-        self.opacity = np.clip(opacity * opacity_factor, 0, 1).astype(np.float32)
+        if opacity_rule == "optical_depth":
+            self.opacity = (1 - (1 - np.clip(opacity, 0, 1)) ** opacity_factor).astype(
+                np.float32
+            )
+        else:
+            self.opacity = np.clip(opacity * opacity_factor, 0, 1).astype(np.float32)
 
         # General_Scene uses SH0 * features_dc + 0.5 in the image encoding.
         encoded = 0.28209479177387814 * row["features_dc"] + 0.5
